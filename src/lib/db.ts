@@ -245,6 +245,11 @@ const DAILY_LIMITS: Record<string, number> = {
   'generate-speech-audio': 12,
   'aawax-chat': 120,
   'generate-insights': 20,
+  // The live voice coach. One reply and a few spoken sentences per turn, so
+  // these are counted in turns: 300 is several long practice conversations.
+  'voice-reply': 300,
+  'voice-speak': 900,
+  'voice-score': 30,
   // Guests are counted per address as well as per cookie, because a guest
   // identity costs nothing to mint: without this, clearing the cookie was an
   // unlimited free tier. A whole class on school Wi-Fi shares one public address, so this is sized

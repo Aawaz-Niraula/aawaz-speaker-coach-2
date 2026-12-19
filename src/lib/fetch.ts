@@ -1,6 +1,6 @@
 import { UserFacingError } from '@/lib/ai';
 
-type TrafficClass ='transcription' | 'chat' | 'tts' | 'voice';
+type TrafficClass ='transcription' | 'chat' | 'tts' | 'voice' | 'live-tts';
 
 type TrafficPool = {
   active: number;
@@ -20,10 +20,12 @@ const DEFAULT_TRAFFIC_LIMITS: Record<TrafficClass, number> = {
   chat: 30,
   tts: 6,
   voice: 4,
+  // The live coach's sentence-by-sentence speech: short, fast calls.
+  'live-tts': 20,
 };
 
 function getTrafficLimit(kind: TrafficClass) {
-  const value = Number(process.env[`AAWAZ_${kind.toUpperCase()}_CONCURRENCY`]);
+  const value = Number(process.env[`AAWAZ_${kind.toUpperCase().replace('-', '_')}_CONCURRENCY`]);
   return Number.isFinite(value) && value > 0 ? Math.floor(value) : DEFAULT_TRAFFIC_LIMITS[kind];
 }
 
