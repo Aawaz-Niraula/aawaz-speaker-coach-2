@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
-import { buildMessages, buildScoreTranscript, buildSystemPrompt, describeDelivery, parseSpeakRequest, parseVoiceRequest } from './voice';
+import { buildMessages, buildScorePrompt, buildScoreTranscript, buildSystemPrompt, describeDelivery, parseSpeakRequest, parseVoiceRequest, reportSchema } from './voice';
+import { PERSONAS, personaVoice } from './voice-personas';
 
 function parse(body: Record<string, unknown>) {
   const result = parseVoiceRequest(body);
@@ -14,7 +15,7 @@ describe('parseVoiceRequest', () => {
     expect(parseVoiceRequest({ mode: 'drill', drill: 'juggling' })).toEqual({ error: 'Pick a drill first.' });
   });
 
-  it('drops the coach opening line and merges back-to-back turns', () => {
+  it('keeps the coach opening line behind a cue and merges back-to-back turns', () => {
     const request = parse({
       mode: 'coach',
       history: [
@@ -26,6 +27,8 @@ describe('parseVoiceRequest', () => {
       ],
     });
     expect(request.history).toEqual([
+      { role: 'user', content: '[The session just started. Open it.]', delivery: null },
+      { role: 'assistant', content: 'Hi! What are we working on?', delivery: null },
       { role: 'user', content: 'My wedding toast. It is on Saturday.', delivery: null },
     ]);
   });
@@ -82,7 +85,7 @@ describe('prompts', () => {
         { role: 'user', content: 'I build apps.', delivery: { wpm: 140 } },
       ],
     }));
-    expect(transcript).toBe('Candidate: Ready\n\nInterviewer: Tell me about yourself.\n\nCandidate: I build apps.\n\n[Measured delivery of this answer: 140 words per minute (good pace).]');
+    expect(transcript).toBe('Candidate: Ready\n\nInterviewer (Maya): Tell me about yourself.\n\nCandidate: I build apps.\n\n[Measured delivery of this answer: 140 words per minute (good pace).]');
   });
 
   it('describes delivery in words', () => {
@@ -100,5 +103,42 @@ describe('parseSpeakRequest', () => {
   it('refuses empty and overlong text', () => {
     expect(parseSpeakRequest({ text: '   ' })).toEqual({ error: 'Nothing to say.' });
     expect('error' in parseSpeakRequest({ text: 'a'.repeat(601) })).toBe(true);
+  });
+});
+
+describe('personas', () => {
+  it('gives each persona its own character in the prompt', () => {
+    const skeptic = buildSystemPrompt(parse({ mode: 'interview', persona: 'skeptic', topic: 'analyst' }));
+    expect(skeptic).toContain('You are Victor');
+    expect(skeptic).toContain('mock interview for: analyst');
+    const rosa = buildSystemPrompt(parse({ mode: 'debate', persona: 'firebrand', topic: 'Homework should be banned', side: 'against' }));
+    expect(rosa).toContain('You are Rosa');
+    expect(rosa).toContain('The speaker argues AGAINST the motion. You argue FOR it');
+  });
+
+  it('falls back to a persona of the right kind', () => {
+    expect(parse({ mode: 'debate', persona: 'skeptic' }).persona?.id).toBe('logician');
+    expect(parse({ mode: 'interview' }).persona?.id).toBe('mentor');
+    expect(parse({ mode: 'coach', persona: 'skeptic' }).persona).toBeNull();
+  });
+
+  it('reads each voice from its own environment variable', () => {
+    const env = { INWORLD_VOICE_PERSONA_ROOKIE: 'Timothy', INWORLD_VOICE_INTERVIEWER: 'Mark' };
+    expect(personaVoice('rookie', env)).toBe('Timothy');
+    expect(personaVoice('logician', env)).toBe('Mark');
+    expect(personaVoice('mentor', env)).toBe('Ashley');
+    expect(personaVoice('nobody', env)).toBeUndefined();
+  });
+
+  it('has unique ids', () => {
+    expect(new Set(PERSONAS.map((p) => p.id)).size).toBe(PERSONAS.length);
+  });
+});
+
+describe('debate report', () => {
+  it('asks for a winner only in debates', () => {
+    expect(reportSchema('debate').required).toContain('winner');
+    expect(reportSchema('interview').required).not.toContain('winner');
+    expect(buildScorePrompt(parse({ mode: 'debate', persona: 'diplomat', topic: 'Cities should ban cars' }))).toContain('against Grace');
   });
 });

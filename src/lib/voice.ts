@@ -9,10 +9,11 @@
  */
 
 import type { JsonObject } from '@/lib/body';
+import { findPersona, personaVoice, type Persona } from '@/lib/voice-personas';
 
 export const VOICE_MODEL = process.env.VOICE_CLAUDE_MODEL || 'claude-haiku-5-5';
 
-export const VOICE_MODES = ['coach', 'interview', 'drill'] as const;
+export const VOICE_MODES = ['coach', 'interview', 'debate', 'drill'] as const;
 export type VoiceMode = (typeof VOICE_MODES)[number];
 
 export const DRILLS = ['pace', 'clarity', 'volume', 'pauses', 'fillers'] as const;
@@ -39,8 +40,12 @@ export type VoiceRequest = {
   mode: VoiceMode;
   history: VoiceTurn[];
   drill: Drill | null;
-  /** The interview's role or topic, e.g. "junior product designer". */
+  /** The interview's role, or the debate's motion. */
   topic: string;
+  /** Who the speaker faces in an interview or debate. */
+  persona: Persona | null;
+  /** The speaker's side of a debate motion. */
+  side: 'for' | 'against';
 };
 
 const MAX_TURNS = 30;
@@ -100,11 +105,18 @@ export function parseVoiceRequest(body: JsonObject): { request: VoiceRequest } |
     .slice(-MAX_TURNS);
 
   // The API wants the conversation to start with the user. The app's opening
-  // line is the coach's, so a leading assistant turn is folded into a cue.
-  while (history.length && history[0].role === 'assistant') history.shift();
+  // line is the coach's, so a cue from the app goes before it.
+  if (history.length && history[0].role === 'assistant') {
+    history.unshift({ role: 'user', content: OPENING_CUE, delivery: null });
+  }
 
-  return { request: { mode, history: mergeRuns(history), drill, topic } };
+  const persona = mode === 'interview' || mode === 'debate' ? findPersona(body.persona, mode) : null;
+  const side = body.side === 'against' ? 'against' : 'for';
+
+  return { request: { mode, history: mergeRuns(history), drill, topic, persona, side } };
 }
+
+const OPENING_CUE = '[The session just started. Open it.]';
 
 /** Joins back-to-back turns from the same speaker, which the API rejects. */
 function mergeRuns(turns: VoiceTurn[]): VoiceTurn[] {
@@ -163,7 +175,7 @@ function annotated(turn: VoiceTurn): string {
 export function buildMessages(request: VoiceRequest): Array<{ role: 'user' | 'assistant'; content: string }> {
   const messages = request.history.map((t) => ({ role: t.role, content: annotated(t) }));
   if (!messages.length) {
-    messages.push({ role: 'user', content: '[The session just started. Open it.]' });
+    messages.push({ role: 'user', content: OPENING_CUE });
   } else if (messages[messages.length - 1].role === 'assistant') {
     // The user said nothing new (for example a timed-out silence).
     messages.push({ role: 'user', content: '[The speaker stayed silent.]' });
@@ -200,14 +212,32 @@ ${SPOKEN_RULES}`;
 
     case 'interview': {
       const topic = request.topic || 'a general job interview';
-      return `${intro}
+      const persona = request.persona ?? findPersona(null, 'interview');
+      return `${persona.character}
 
-You are running a realistic mock interview for: ${topic}. Play a friendly but professional interviewer.
-- When the session just started, introduce yourself in one sentence and ask the first question.
+You are running a realistic mock interview for: ${topic}, inside Aawaz Speaker Coach, a speaking practice app. Stay fully in character as ${persona.name} the whole time.
+- When the session just started, introduce yourself by name in one sentence and ask the first question.
 - Ask one question at a time. Mix common questions (tell me about yourself, strengths, a challenge you handled) with ones specific to the role.
 - Follow up once when an answer is vague, then move on.
-- Stay in character. Don't coach during the interview; save feedback for the end. Only if delivery is a real problem (much too fast, very quiet) may you add a few words like "take your time".
+- Stay in character. Don't coach during the interview; the app gives the report at the end. Only if delivery is a real problem (much too fast, very quiet) may you react the way your character would.
 - After about six questions, thank them and say you're ready to give their score.
+
+${SPOKEN_RULES}`;
+    }
+
+    case 'debate': {
+      const motion = request.topic || 'This house believes social media does more harm than good';
+      const persona = request.persona ?? findPersona(null, 'debate');
+      const theirs = request.side === 'for' ? 'against' : 'for';
+      return `${persona.character}
+
+You are in a live one-on-one spoken debate inside Aawaz Speaker Coach, a speaking practice app. Stay fully in character as ${persona.name} the whole time.
+The motion: "${motion}". The speaker argues ${request.side.toUpperCase()} the motion. You argue ${theirs.toUpperCase()} it, and you genuinely try to win.
+- When the session just started, greet them by name, state the motion and your side in one or two sentences, and invite their opening argument.
+- Each turn: respond to the specific point they just made first (quote or paraphrase it), then add one argument of your own, then hand back with a challenge or question.
+- Keep turns short and punchy, like a real exchange, not speeches. Never agree to switch sides.
+- After about six exchanges, ask for their closing statement. After it, give a two-sentence closing of your own and say the judges are ready.
+- Don't coach or score during the debate; the app gives the report at the end.
 
 ${SPOKEN_RULES}`;
     }
@@ -226,45 +256,81 @@ ${SPOKEN_RULES}`;
   }
 }
 
-/** The JSON shape of an interview's final scorecard. */
-export const INTERVIEW_SCORE_SCHEMA = {
+const CATEGORY_SCHEMA = {
   type: 'object',
   properties: {
-    overall: { type: 'integer', description: 'Overall score out of 100.' },
-    summary: { type: 'string', description: 'One or two spoken sentences: the verdict.' },
-    categories: {
-      type: 'array',
-      items: {
-        type: 'object',
-        properties: {
-          name: { type: 'string', description: 'One or two words, e.g. "Content", "Structure", "Delivery", "Confidence".' },
-          score: { type: 'integer', description: 'Out of 100.' },
-          note: { type: 'string', description: 'At most 12 words.' },
-        },
-        required: ['name', 'score', 'note'],
-        additionalProperties: false,
-      },
-    },
-    strengths: { type: 'array', items: { type: 'string', description: 'At most 10 words.' } },
-    fixes: { type: 'array', items: { type: 'string', description: 'At most 14 words.' } },
+    name: { type: 'string', description: 'One or two words.' },
+    score: { type: 'integer', description: 'Out of 100.' },
+    note: { type: 'string', description: 'At most 12 words.' },
   },
-  required: ['overall', 'summary', 'categories', 'strengths', 'fixes'],
+  required: ['name', 'score', 'note'],
   additionalProperties: false,
 } as const;
 
-export function buildScorePrompt(request: VoiceRequest): string {
-  const topic = request.topic || 'a general job interview';
-  return `You are Aawax, an interview coach. Score the candidate's mock interview for: ${topic}.
+const MOMENT_SCHEMA = {
+  type: 'object',
+  properties: {
+    answer: { type: 'integer', description: "Which of the speaker's turns, counting from 1." },
+    quote: { type: 'string', description: "At most 14 words, copied from the speaker's turn." },
+    kind: { type: 'string', enum: ['strong', 'weak'] },
+    note: { type: 'string', description: 'Why it worked or what to say instead. At most 22 words.' },
+  },
+  required: ['answer', 'quote', 'kind', 'note'],
+  additionalProperties: false,
+} as const;
 
-The transcript comes from speech recognition. Lines in square brackets are the app's measurements of how the candidate spoke each answer.
-
-Give an overall score out of 100 and four categories: Content, Structure, Delivery, Confidence. Be honest and specific to what they said: a typical decent answer scores in the 60s and 70s. Give two strengths and three fixes, each short. The summary is read aloud, so write it as one or two plain spoken sentences.`;
+/** The JSON shape of the report after an interview or a debate. */
+export function reportSchema(mode: VoiceMode) {
+  const properties: Record<string, unknown> = {
+    overall: { type: 'integer', description: 'Overall score out of 100.' },
+    summary: { type: 'string', description: 'One or two spoken sentences: the verdict.' },
+    categories: { type: 'array', items: CATEGORY_SCHEMA },
+    strengths: { type: 'array', items: { type: 'string', description: 'At most 10 words.' } },
+    fixes: { type: 'array', items: { type: 'string', description: 'At most 14 words.' } },
+    moments: { type: 'array', items: MOMENT_SCHEMA },
+  };
+  const required = ['overall', 'summary', 'categories', 'strengths', 'fixes', 'moments'];
+  if (mode === 'debate') {
+    properties.winner = { type: 'string', enum: ['speaker', 'opponent', 'draw'] };
+    properties.winnerReason = { type: 'string', description: 'One sentence: why they won or lost.' };
+    required.push('winner', 'winnerReason');
+  }
+  return { type: 'object', properties, required, additionalProperties: false };
 }
 
-/** The whole interview as one transcript for scoring. */
+export function buildScorePrompt(request: VoiceRequest): string {
+  const shared = `The transcript comes from speech recognition. Lines in square brackets are the app's measurements of how the speaker spoke each turn; [Cut off] marks where the speaker talked over the other side.
+
+Be honest and specific to what they actually said: a typical decent performance scores in the 60s and 70s. Give two or three strengths and three fixes, each short. Pick three to five key moments from the speaker's own turns, both strong and weak, quoting their words exactly. The summary is read aloud, so write it as one or two plain spoken sentences addressed to the speaker.`;
+
+  if (request.mode === 'debate') {
+    const motion = request.topic || 'the motion';
+    const opponent = request.persona?.name ?? 'the opponent';
+    return `You are Aawax, an expert debate judge. Judge this one-on-one spoken debate on "${motion}". The speaker argued ${request.side.toUpperCase()} the motion against ${opponent}.
+
+Decide who won on the strength of arguments and rebuttals, not on who spoke more. Score five categories: Argument, Rebuttal, Evidence, Delivery, Composure.
+
+${shared}`;
+  }
+
+  const topic = request.topic || 'a general job interview';
+  const interviewer = request.persona?.name ?? 'the interviewer';
+  return `You are Aawax, an interview coach. Score the candidate's mock interview for: ${topic}, run by ${interviewer}.
+
+Score four categories: Content, Structure, Delivery, Confidence.
+
+${shared}`;
+}
+
+/** The whole session as one transcript for scoring. */
 export function buildScoreTranscript(request: VoiceRequest): string {
+  const other = request.mode === 'debate'
+    ? `Opponent (${request.persona?.name ?? 'opponent'})`
+    : `Interviewer (${request.persona?.name ?? 'interviewer'})`;
+  const speaker = request.mode === 'debate' ? 'Speaker' : 'Candidate';
   return request.history
-    .map((t) => `${t.role === 'assistant' ? 'Interviewer' : 'Candidate'}: ${annotated(t)}`)
+    .filter((t) => t.content !== OPENING_CUE)
+    .map((t) => `${t.role === 'assistant' ? other : speaker}: ${annotated(t)}`)
     .join('\n\n');
 }
 
@@ -287,7 +353,10 @@ export function parseSpeakRequest(body: JsonObject): { text: string; voiceId: st
   if (!text) return { error: 'Nothing to say.' };
   if (text.length > MAX_SPEAK_CHARS) return { error: 'That line is too long to speak in one go.' };
 
-  const voice: SpeakVoice = body.voice === 'interviewer' ? 'interviewer' : 'coach';
   const rate = clampNumber(body.rate, 0.8, 1.25) ?? 1;
+  // A persona's own voice, when the app names one.
+  const persona = typeof body.persona === 'string' ? personaVoice(body.persona) : undefined;
+  if (persona) return { text, voiceId: persona, rate };
+  const voice: SpeakVoice = body.voice === 'interviewer' ? 'interviewer' : 'coach';
   return { text, voiceId: SPEAK_VOICES[voice], rate };
 }

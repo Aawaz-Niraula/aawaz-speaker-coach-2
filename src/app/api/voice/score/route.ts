@@ -4,14 +4,16 @@ import { NextRequest } from 'next/server';
 import { logProviderError } from '@/lib/ai';
 import { readJsonObject } from '@/lib/body';
 import { requireSameOrigin } from '@/lib/identity';
-import { INTERVIEW_SCORE_SCHEMA, VOICE_MODEL, buildScorePrompt, buildScoreTranscript, parseVoiceRequest } from '@/lib/voice';
+import { VOICE_MODEL, buildScorePrompt, buildScoreTranscript, parseVoiceRequest, reportSchema } from '@/lib/voice';
 import { passVoiceGate } from '@/lib/voice-gate';
 
 /**
- * POST /api/voice/score — the scorecard at the end of a mock interview.
+ * POST /api/voice/score — the report at the end of a mock interview or debate.
  *
- * Body: the same shape as /api/voice/reply with mode 'interview'.
- * Returns { overall, summary, categories: [{ name, score, note }], strengths, fixes }.
+ * Body: the same shape as /api/voice/reply, with mode 'interview' or 'debate'.
+ * Returns { overall, summary, categories: [{ name, score, note }], strengths,
+ * fixes, moments: [{ answer, quote, kind, note }] }, plus { winner, winnerReason }
+ * for a debate.
  */
 
 const client = new Anthropic();
@@ -27,7 +29,8 @@ export async function POST(req: NextRequest) {
   const { body, response: bodyError } = await readJsonObject(req);
   if (bodyError) return bodyError;
 
-  const parsed = parseVoiceRequest({ ...body, mode: 'interview' });
+  const mode = body.mode === 'debate' ? 'debate' : 'interview';
+  const parsed = parseVoiceRequest({ ...body, mode });
   if ('error' in parsed) return Response.json({ error: parsed.error }, { status: 400 });
   const { request } = parsed;
 
@@ -46,10 +49,10 @@ export async function POST(req: NextRequest) {
     const message = await client.messages.create(
       {
         model: VOICE_MODEL,
-        max_tokens: 1500,
+        max_tokens: 3000,
         output_config: {
           effort: 'medium',
-          format: { type: 'json_schema', schema: INTERVIEW_SCORE_SCHEMA },
+          format: { type: 'json_schema', schema: reportSchema(request.mode) },
         },
         system: buildScorePrompt(request),
         messages: [{ role: 'user', content: buildScoreTranscript(request) }],
@@ -58,7 +61,7 @@ export async function POST(req: NextRequest) {
     );
 
     if (message.stop_reason === 'refusal') {
-      return Response.json({ error: 'The coach could not score this interview.' }, { status: 422 });
+      return Response.json({ error: 'The coach could not score this session.' }, { status: 422 });
     }
 
     const text = message.content.flatMap((block) => (block.type === 'text' ? [block.text] : [])).join('');
@@ -68,10 +71,10 @@ export async function POST(req: NextRequest) {
     if (error instanceof Anthropic.APIError) {
       logProviderError('voice-score', error.status ?? 0, error.message);
       const busy = error.status === 429 || (error.status ?? 0) >= 500;
-      return Response.json({ error: 'The coach could not score this interview right now.' }, { status: busy ? 503 : 502 });
+      return Response.json({ error: 'The coach could not score this session right now.' }, { status: busy ? 503 : 502 });
     }
     console.error('[voice-score] failed:', error);
-    return Response.json({ error: 'The coach could not score this interview right now.' }, { status: 502 });
+    return Response.json({ error: 'The coach could not score this session right now.' }, { status: 502 });
   }
 }
 
